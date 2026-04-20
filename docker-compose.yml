@@ -1,0 +1,494 @@
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: 10m
+    max-file: '3'
+
+x-common-env: &common-env
+  PUID: ${PUID:-1000}
+  PGID: ${PGID:-1000}
+  TZ: ${TZ:-UTC}
+
+x-rclone-fuse: &rclone-fuse
+  cap_add:
+    - SYS_ADMIN
+  devices:
+    - /dev/fuse
+  security_opt:
+    - apparmor:unconfined
+
+services:
+  zurg:
+    image: ghcr.io/debridmediamanager/zurg-testing:latest
+    container_name: xandarr-zurg
+    restart: unless-stopped
+    networks:
+      - xandarr
+    volumes:
+      - ./config/zurg/config.yml:/app/config.yml
+    healthcheck:
+      test: curl http://localhost:9999/ || exit 1
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    mem_limit: 512m
+    logging: *logging
+
+  sabnzbd:
+    image: linuxserver/sabnzbd:latest
+    container_name: xandarr-sabnzbd
+    restart: unless-stopped
+    networks:
+      - xandarr
+    ports:
+      - ${SABNZBD_PORT:-8080}:8080
+    environment:
+      <<: *common-env
+    volumes:
+      - ./config/sabnzbd:/config
+      - ./data/usenet/downloads:/downloads
+      - ./data/usenet/incomplete:/incomplete-downloads
+    healthcheck:
+      test: curl http://localhost:8080/api?mode=version || exit 1
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    mem_limit: 1g
+    logging: *logging
+
+  decypharr:
+    image: ghcr.io/sirrobot01/decypharr:latest
+    container_name: xandarr-decypharr
+    restart: unless-stopped
+    networks:
+      - xandarr
+    <<: *rclone-fuse
+    depends_on:
+      zurg:
+        condition: service_healthy
+      sabnzbd:
+        condition: service_started
+    ports:
+      - ${DECYPHARR_PORT:-8282}:8282
+    volumes:
+      - ./config/decypharr:/app
+      - ./config/rclone/rclone.conf:/etc/rclone.conf:ro
+      - ./scripts/rclone/decypharr-entry.sh:/rclone-entry.sh:ro
+      - ./data/downloads:/downloads
+      - ${MEDIA_PATH:-./data/library}:/media
+    entrypoint: /rclone-entry.sh
+    command: /usr/bin/decypharr --config /app
+    healthcheck:
+      test: wget -q --spider http://localhost:8282 || exit 1
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    mem_limit: 1g
+    logging: *logging
+
+  sonarr:
+    build:
+      context: ./dockerfiles
+      dockerfile: arr.Dockerfile
+      args:
+        BASE_IMAGE: linuxserver/sonarr:latest
+    image: xandarr/sonarr-rclone:latest
+    container_name: xandarr-sonarr
+    restart: unless-stopped
+    networks:
+      - xandarr
+    <<: *rclone-fuse
+    depends_on:
+      decypharr:
+        condition: service_healthy
+    ports:
+      - ${SONARR_PORT:-8989}:8989
+    environment:
+      <<: *common-env
+    volumes:
+      - ./config/sonarr:/config
+      - ./config/rclone/rclone.conf:/etc/rclone.conf:ro
+      - ./scripts/rclone/mount-entry.sh:/mount-entry.sh:ro
+      - ${MEDIA_PATH:-./data/library}:/media
+      - ./data/downloads:/downloads
+    entrypoint: /mount-entry.sh
+    command: /init
+    healthcheck:
+      test: curl http://localhost:8989/ping || exit 1
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    mem_limit: 1g
+    logging: *logging
+
+  radarr:
+    build:
+      context: ./dockerfiles
+      dockerfile: arr.Dockerfile
+      args:
+        BASE_IMAGE: linuxserver/radarr:latest
+    image: xandarr/radarr-rclone:latest
+    container_name: xandarr-radarr
+    restart: unless-stopped
+    networks:
+      - xandarr
+    <<: *rclone-fuse
+    depends_on:
+      decypharr:
+        condition: service_healthy
+    ports:
+      - ${RADARR_PORT:-7878}:7878
+    environment:
+      <<: *common-env
+    volumes:
+      - ./config/radarr:/config
+      - ./config/rclone/rclone.conf:/etc/rclone.conf:ro
+      - ./scripts/rclone/mount-entry.sh:/mount-entry.sh:ro
+      - ${MEDIA_PATH:-./data/library}:/media
+      - ./data/downloads:/downloads
+    entrypoint: /mount-entry.sh
+    command: /init
+    healthcheck:
+      test: curl http://localhost:7878/ping || exit 1
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    mem_limit: 1g
+    logging: *logging
+
+  prowlarr:
+    image: linuxserver/prowlarr:latest
+    container_name: xandarr-prowlarr
+    restart: unless-stopped
+    networks:
+      - xandarr
+    ports:
+      - ${PROWLARR_PORT:-9696}:9696
+    environment:
+      <<: *common-env
+    dns:
+      - ${DNS_PRIMARY:-1.1.1.1}
+      - ${DNS_SECONDARY:-1.0.0.1}
+    volumes:
+      - ./config/prowlarr:/config
+    healthcheck:
+      test: curl http://localhost:9696/ping || exit 1
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    mem_limit: 512m
+    logging: *logging
+
+  zilean-db:
+    image: postgres:16-alpine
+    container_name: xandarr-zilean-db
+    restart: unless-stopped
+    networks:
+      - xandarr
+    environment:
+      PGDATA: /var/lib/postgresql/data/pgdata
+      POSTGRES_DB: zilean
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${ZILEAN_DB_PASS:-zileanpass}
+    volumes:
+      - zilean_db:/var/lib/postgresql/data/pgdata
+    shm_size: 2gb
+    healthcheck:
+      test: pg_isready -U postgres || exit 1
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    mem_limit: 512m
+    logging: *logging
+
+  zilean:
+    image: ipromknight/zilean:latest
+    container_name: xandarr-zilean
+    restart: unless-stopped
+    networks:
+      - xandarr
+    depends_on:
+      zilean-db:
+        condition: service_healthy
+    environment:
+      Zilean__Database__ConnectionString: Host=zilean-db;Port=5432;Database=zilean;Username=postgres;Password=${ZILEAN_DB_PASS:-zileanpass}
+    volumes:
+      - zilean_data:/app/data
+    healthcheck:
+      test: curl http://localhost:8181/healthchecks/ping || exit 1
+      interval: 30s
+      timeout: 60s
+      retries: 10
+      start_period: 30s
+    mem_limit: 1g
+    logging: *logging
+
+  neutarr:
+    image: iampuid0/neutarr:latest
+    container_name: xandarr-neutarr
+    restart: unless-stopped
+    networks:
+      - xandarr
+    ports:
+      - ${NEUTARR_PORT:-9705}:9705
+    environment:
+      <<: *common-env
+    volumes:
+      - ./config/neutarr:/config
+    mem_limit: 512m
+    logging: *logging
+
+  lidarr:
+    build:
+      context: ./dockerfiles
+      dockerfile: arr.Dockerfile
+      args:
+        BASE_IMAGE: linuxserver/lidarr:latest
+    image: xandarr/lidarr-rclone:latest
+    container_name: xandarr-lidarr
+    restart: unless-stopped
+    networks:
+      - xandarr
+    <<: *rclone-fuse
+    depends_on:
+      decypharr:
+        condition: service_healthy
+    ports:
+      - ${LIDARR_PORT:-8686}:8686
+    environment:
+      <<: *common-env
+    volumes:
+      - ./config/lidarr:/config
+      - ./config/rclone/rclone.conf:/etc/rclone.conf:ro
+      - ./scripts/rclone/mount-entry.sh:/mount-entry.sh:ro
+      - ${MEDIA_PATH:-./data/library}:/media
+      - ./data/downloads:/downloads
+    entrypoint: /mount-entry.sh
+    command: /init
+    healthcheck:
+      test: curl http://localhost:8686/ping || exit 1
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    mem_limit: 1g
+    profiles:
+      - lidarr
+    logging: *logging
+
+  readarr:
+    build:
+      context: ./dockerfiles
+      dockerfile: arr.Dockerfile
+      args:
+        BASE_IMAGE: linuxserver/readarr:${READARR_TAG:-develop}
+    image: xandarr/readarr-rclone:latest
+    container_name: xandarr-readarr
+    restart: unless-stopped
+    networks:
+      - xandarr
+    <<: *rclone-fuse
+    depends_on:
+      decypharr:
+        condition: service_healthy
+    ports:
+      - ${READARR_PORT:-8787}:8787
+    environment:
+      <<: *common-env
+    volumes:
+      - ./config/readarr:/config
+      - ./config/rclone/rclone.conf:/etc/rclone.conf:ro
+      - ./scripts/rclone/mount-entry.sh:/mount-entry.sh:ro
+      - ${MEDIA_PATH:-./data/library}:/media
+      - ./data/downloads:/downloads
+    entrypoint: /mount-entry.sh
+    command: /init
+    healthcheck:
+      test: curl http://localhost:8787/ping || exit 1
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    mem_limit: 1g
+    profiles:
+      - readarr
+    logging: *logging
+
+  whisparr:
+    build:
+      context: ./dockerfiles
+      dockerfile: arr.Dockerfile
+      args:
+        BASE_IMAGE: ghcr.io/hotio/whisparr:latest
+    image: xandarr/whisparr-rclone:latest
+    container_name: xandarr-whisparr
+    restart: unless-stopped
+    networks:
+      - xandarr
+    <<: *rclone-fuse
+    depends_on:
+      decypharr:
+        condition: service_healthy
+    ports:
+      - ${WHISPARR_PORT:-6969}:6969
+    environment:
+      <<: *common-env
+    volumes:
+      - ./config/whisparr:/config
+      - ./config/rclone/rclone.conf:/etc/rclone.conf:ro
+      - ./scripts/rclone/mount-entry.sh:/mount-entry.sh:ro
+      - ${MEDIA_PATH:-./data/library}:/media
+      - ./data/downloads:/downloads
+    entrypoint: /mount-entry.sh
+    command: /init
+    healthcheck:
+      test: curl http://localhost:6969/ping || exit 1
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    mem_limit: 1g
+    profiles:
+      - whisparr
+    logging: *logging
+
+  jellyfin:
+    build:
+      context: ./dockerfiles
+      dockerfile: jellyfin.Dockerfile
+    image: xandarr/jellyfin-rclone:latest
+    container_name: xandarr-jellyfin
+    restart: unless-stopped
+    networks:
+      - xandarr
+    <<: *rclone-fuse
+    depends_on:
+      decypharr:
+        condition: service_healthy
+    ports:
+      - ${JELLYFIN_PORT:-8096}:8096
+    environment:
+      <<: *common-env
+    volumes:
+      - ./config/jellyfin:/config
+      - ./config/rclone/rclone.conf:/etc/rclone.conf:ro
+      - ./scripts/rclone/mount-entry.sh:/mount-entry.sh:ro
+      - ${MEDIA_PATH:-./data/library}:/media
+      - ./data/downloads:/downloads:ro
+    entrypoint: /mount-entry.sh
+    command: /init
+    healthcheck:
+      test: curl http://localhost:8096/health || exit 1
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    mem_limit: 2g
+    profiles:
+      - jellyfin
+    logging: *logging
+
+  plex:
+    build:
+      context: ./dockerfiles
+      dockerfile: plex.Dockerfile
+    image: xandarr/plex-rclone:latest
+    container_name: xandarr-plex
+    restart: unless-stopped
+    networks:
+      - xandarr
+    <<: *rclone-fuse
+    depends_on:
+      decypharr:
+        condition: service_healthy
+    ports:
+      - ${PLEX_PORT:-32400}:32400
+    environment:
+      <<: *common-env
+      PLEX_CLAIM: ${PLEX_CLAIM}
+      VERSION: docker
+    volumes:
+      - ./config/plex:/config
+      - plex_db:/config/Library/Application Support/Plex Media Server/Plug-in Support/Databases
+      - ./config/rclone/rclone.conf:/etc/rclone.conf:ro
+      - ./scripts/rclone/mount-entry.sh:/mount-entry.sh:ro
+      - ${MEDIA_PATH:-./data/library}:/media
+      - ./data/downloads:/downloads:ro
+    entrypoint: /mount-entry.sh
+    command: /init
+    healthcheck:
+      test: curl http://localhost:32400/identity || exit 1
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    mem_limit: 2g
+    profiles:
+      - plex
+    logging: *logging
+
+  jellyseerr:
+    image: fallenbagel/jellyseerr:latest
+    container_name: xandarr-jellyseerr
+    restart: unless-stopped
+    networks:
+      - xandarr
+    ports:
+      - ${JELLYSEERR_PORT:-5055}:5055
+    environment:
+      <<: *common-env
+    volumes:
+      - ./config/jellyseerr:/app/config
+    healthcheck:
+      test: wget -q --spider http://localhost:5055 || exit 1
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    mem_limit: 512m
+    logging: *logging
+
+  flaresolverr:
+    image: ghcr.io/flaresolverr/flaresolverr:latest
+    container_name: xandarr-flaresolverr
+    restart: unless-stopped
+    networks:
+      - xandarr
+    environment:
+      LOG_LEVEL: info
+      TZ: ${TZ:-UTC}
+    dns:
+      - ${DNS_PRIMARY:-1.1.1.1}
+      - ${DNS_SECONDARY:-1.0.0.1}
+    mem_limit: 512m
+    logging: *logging
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: xandarr-cloudflared
+    restart: unless-stopped
+    networks:
+      - xandarr
+    command: tunnel run
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN}
+    mem_limit: 256m
+    profiles:
+      - cloudflared
+    logging: *logging
+
+networks:
+  xandarr:
+    driver: bridge
+
+volumes:
+  zilean_data:
+  zilean_db:
+  plex_db:
